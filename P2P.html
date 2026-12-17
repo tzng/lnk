@@ -341,7 +341,25 @@ var QUALITY_PRESETS={
     uhd:{label:'UHD',icon:'💎',className:'q-uhd',kbpsText:'32 kbps',audioBitrate:32000,videoBitrate:1200000,scaleDown:1.0,width:1280,height:720,fps:30}
 };
 
-var P=parseQueryParams(location.search),roomId=(P.room||'123').replace(/[^a-zA-Z0-9_-]/g,''),role=P.role==='caller'?'caller':'receiver',callType=P.type==='video'?'video':'audio',myName=P.name||'User',peerName=P.peerName||'Connecting...',customReturnUrl=P.returnUrl||P.back||P.chatUrl||'';
+/* PRIVACY: keep call parameters out of the visible URL and browser-history entry.
+   The app still needs them after a reload, so retain them only in this tab's
+   sessionStorage and restore them when the sanitized URL is reloaded. */
+var _callQueryKey='tzng_call_params_v1:'+location.pathname;
+var _callQueryRaw='';
+try{
+    if(location.search){
+        _callQueryRaw=location.search;
+        sessionStorage.setItem(_callQueryKey,JSON.stringify({ts:Date.now(),query:_callQueryRaw}));
+    }else{
+        var _savedCallQuery=JSON.parse(sessionStorage.getItem(_callQueryKey)||'null');
+        if(_savedCallQuery&&_savedCallQuery.query&&Date.now()-(_savedCallQuery.ts||0)<12*60*60*1000)_callQueryRaw=_savedCallQuery.query;
+    }
+}catch(e){_callQueryRaw=location.search||'';}
+var P=parseQueryParams(_callQueryRaw),roomId=(P.room||'123').replace(/[^a-zA-Z0-9_-]/g,''),role=P.role==='caller'?'caller':'receiver',callType=P.type==='video'?'video':'audio',myName=P.name||'User',peerName=P.peerName||'Connecting...',customReturnUrl=P.returnUrl||P.back||P.chatUrl||'';
+/* Replace the current history entry instead of adding another one. */
+try{if(location.search||location.hash)history.replaceState(history.state,'',location.pathname);}catch(e){}
+/* A neutral page title prevents caller names or call types appearing as history titles. */
+try{document.title='';}catch(e){}
 (function(){try{
     var sp=localStorage.getItem('vault_active_peer_name')||sessionStorage.getItem('vault_active_peer_name')||'';
     var ss=localStorage.getItem('vault_active_my_name')||sessionStorage.getItem('vault_active_my_name')||'';
@@ -655,7 +673,7 @@ diagMark('page');var _browserDiag=$('browser-capabilities');if(_browserDiag){_br
 var currentStep='STEP1_PREWARM',_stepEnteredAt=Date.now(),_step3AttemptCount=0,_receiverHasAccepted=false;
 function setStep(s){if(currentStep!==s){currentStep=s;_stepEnteredAt=Date.now()}}
 
-var peer=null,activeCall=null,localStream=null,dataConn=null,_dataConnStartedAt=0,currentMicId=null,_micFallbackActive=false,_micPromptInProgress=false,_mediaInitPromise=null,_cachedAudioInputs=[],_devicesLoadedOnce=false,_appStarting=false,_peerReady=false,_callEverConnected=false,_gotRemoteStream=false,_mediaReadyDone=false,_hasRealCameraStream=false,_ncBusy=false,_callSeq=0,_disconnectedSince=0,_stepLoopTimer=null,_audioPlayTimer=null,_statsTimer=null,_prevInBytes=0,_hasInboundAudioFlow=false,isMuted=false,isVideoOff=false,callEnded=false,noiseMode='off',qualityMode=(P.quality&&QUALITY_PRESETS[P.quality])?P.quality:(callType==='video'?'sd':'ultra'),_modeUpdatedAt=0,_noiseModeManuallySelected=false,_unsupportedNoiseModes={enc:false,nc:false,off:false,raw:false},callTimerInterval=null,callSeconds=0,lastTap=0,_bgWorker=null,_bgFallbackTimer=null,_unlockCtx=null,_callNotificationSW=null,_cameraFacing='user',_cameraSwitchBusy=false,_remoteVideoRefreshAsked=false,_localVideoRefreshBusy=false,_lastLocalVideoRefreshAt=0,_localVideoRecoveryCount=0,_adaptiveVideoLevel=1,_lastAdaptiveAt=0;
+var peer=null,activeCall=null,localStream=null,dataConn=null,_dataConnStartedAt=0,_disconnectAlertActive=false,_networkRecoveryBusy=false,_lastNetworkChangeAt=0,currentMicId=null,_micFallbackActive=false,_micPromptInProgress=false,_mediaInitPromise=null,_cachedAudioInputs=[],_devicesLoadedOnce=false,_appStarting=false,_peerReady=false,_callEverConnected=false,_gotRemoteStream=false,_mediaReadyDone=false,_hasRealCameraStream=false,_ncBusy=false,_callSeq=0,_disconnectedSince=0,_stepLoopTimer=null,_audioPlayTimer=null,_statsTimer=null,_prevInBytes=0,_hasInboundAudioFlow=false,isMuted=false,isVideoOff=false,callEnded=false,noiseMode='off',qualityMode=(P.quality&&QUALITY_PRESETS[P.quality])?P.quality:(callType==='video'?'sd':'ultra'),_modeUpdatedAt=0,_noiseModeManuallySelected=false,_unsupportedNoiseModes={enc:false,nc:false,off:false,raw:false},callTimerInterval=null,callSeconds=0,lastTap=0,_bgWorker=null,_bgFallbackTimer=null,_unlockCtx=null,_callNotificationSW=null,_cameraFacing='user',_cameraSwitchBusy=false,_remoteVideoRefreshAsked=false,_localVideoRefreshBusy=false,_lastLocalVideoRefreshAt=0,_localVideoRecoveryCount=0,_adaptiveVideoLevel=1,_lastAdaptiveAt=0;
 
 function $(id){return document.getElementById(id)}
 var remoteVideo=$('remote-video'),localVideo=$('local-video'),remoteAudio=$('remote-audio'),statusText=$('call-status'),lockOverlay=$('lock-overlay');
@@ -670,6 +688,30 @@ if(remoteAudio&&!remoteAudio._diagAudioEventsBound){
 }
 
 function setStatusMessage(msg,lvl){if(!statusText)return;statusText.innerText=msg;statusText.className=lvl==='err'?'err-status':(lvl==='warn'?'warn-status':'')}
+
+/* One short audible/vibration alert per disconnect incident; reset after recovery. */
+function playDisconnectAlert(){
+    if(_disconnectAlertActive||callEnded)return;
+    _disconnectAlertActive=true;
+    try{if(navigator.vibrate)navigator.vibrate([180,90,180])}catch(e){}
+    try{
+        var Ctx=window.AudioContext||window.webkitAudioContext,ctx=_unlockCtx;
+        if(!ctx&&Ctx)ctx=new Ctx();
+        if(ctx){
+            if(ctx.state==='suspended')ctx.resume().catch(function(){});
+            var osc=ctx.createOscillator(),gain=ctx.createGain(),start=ctx.currentTime;
+            osc.type='sine';osc.frequency.setValueAtTime(880,start);
+            gain.gain.setValueAtTime(0.0001,start);
+            gain.gain.exponentialRampToValueAtTime(0.12,start+0.025);
+            gain.gain.exponentialRampToValueAtTime(0.0001,start+0.22);
+            osc.connect(gain);gain.connect(ctx.destination);osc.start(start);osc.stop(start+0.24);
+            setTimeout(function(){
+                try{var o=ctx.createOscillator(),g=ctx.createGain(),t=ctx.currentTime;o.type='sine';o.frequency.setValueAtTime(660,t);g.gain.setValueAtTime(0.0001,t);g.gain.exponentialRampToValueAtTime(0.10,t+0.025);g.gain.exponentialRampToValueAtTime(0.0001,t+0.20);o.connect(g);g.connect(ctx.destination);o.start(t);o.stop(t+0.22)}catch(e){}
+            },280);
+        }
+    }catch(e){}
+}
+function clearDisconnectAlert(){_disconnectAlertActive=false}
 
 function prepareCallNotification(){if(!('serviceWorker' in navigator)||window.isSecureContext===false)return;try{navigator.serviceWorker.register('./call-notification-sw.js',{scope:'./'}).then(function(r){_callNotificationSW=r}).catch(function(){})}catch(e){}}
 function showCallNotification(){if(!('Notification' in window)||Notification.permission!=='granted')return;try{prepareCallNotification();var w=_callNotificationSW&&(_callNotificationSW.active||_callNotificationSW.waiting);if(w)w.postMessage({type:'CALL_ACTIVE',title:(peerName&&peerName!=='Connecting...')?peerName:'Secure Call',callType:callType==='video'?'Video Call':'Voice Call'})}catch(e){}}
@@ -825,7 +867,7 @@ function runCurrentStepSupervisor(){
 
     if(role==='caller'){
         if(!_receiverHasAccepted){setStep('STEP2_WAIT_ACCEPT');return}
-        var pc=activeCall&&activeCall.peerConnection,ice=pc?pc.iceConnectionState:'none';
+        var pc=activeCall&&activeCall.peerConnection,ice=pc?pc.iceConnectionState:'none';if(pc&&(pc.connectionState==='failed'||pc.connectionState==='disconnected')&&(ice==='connected'||ice==='completed'))ice=pc.connectionState;
         if(ice==='connected'||ice==='completed'){setStep('STEP4_CONNECTED');_disconnectedSince=0;_step3AttemptCount=0}
         else{
             setStep('STEP3_MEDIA_JOIN');
@@ -836,9 +878,9 @@ function runCurrentStepSupervisor(){
             if((ice==='new'||ice==='checking')&&(now-_stepEnteredAt>=waitLimit)){_stepEnteredAt=now;_step3AttemptCount++;var sc=activeCall;activeCall=null;try{sc.close()}catch(e){}initiateSingleCall()}
         }
     }else if(role==='receiver'&&isCallAcceptedByMe){
-        var rpc=activeCall&&activeCall.peerConnection,rice=rpc?rpc.iceConnectionState:'none';
+        var rpc=activeCall&&activeCall.peerConnection,rice=rpc?rpc.iceConnectionState:'none';if(rpc&&(rpc.connectionState==='failed'||rpc.connectionState==='disconnected')&&(rice==='connected'||rice==='completed'))rice=rpc.connectionState;
         if(rice==='connected'||rice==='completed'){setStep('STEP4_CONNECTED');_disconnectedSince=0}
-        else if(rice==='failed'||(rice==='disconnected'&&_disconnectedSince&&(now-_disconnectedSince>=10000))){setStep('STEP3_MEDIA_JOIN');var rs=activeCall;activeCall=null;_gotRemoteStream=false;_disconnectedSince=0;if(rs)try{rs.close()}catch(e){}sendDataSafe({type:'CALL_ACCEPTED'})}
+        else if(rice==='failed'||(rice==='disconnected'&&_disconnectedSince&&(now-_disconnectedSince>=10000))){setStep('STEP3_MEDIA_JOIN');var rs=activeCall;activeCall=null;_gotRemoteStream=false;_disconnectedSince=0;if(rs)try{rs.close()}catch(e){}sendDataSafe({type:'NETWORK_RECOVERY',reason:'receiver-ice-recovery',ts:now})}
     }
 
     if(isCallConnected()){
@@ -1178,6 +1220,7 @@ function setupDataConn(tc){
     tc.on('data',function(d){
         if(!d||typeof d!=='object')return;
         if(d.type==='CALL_ACCEPTED'){diagMark('accept');if(role==='caller'){diagMark('acceptedSignalReceived');diagAudioEvent('CALL_ACCEPTED_SIGNAL_RECEIVED',{});_receiverHasAccepted=true;if(!_callEverConnected&&!callTimerInterval)setStatusMessage('Connecting...','');if(!isCallConnected()&&!activeCall){setStep('STEP3_MEDIA_JOIN');initiateSingleCall()}}}
+        else if(d.type==='NETWORK_RECOVERY'&&role==='caller'&&!callEnded){_receiverHasAccepted=true;_networkRecoveryBusy=false;try{if(activeCall)activeCall.close()}catch(e){}activeCall=null;_gotRemoteStream=false;_disconnectedSince=0;setStatusMessage('Network changed • Reconnecting call...','warn');setStep('STEP3_MEDIA_JOIN');setTimeout(function(){if(!callEnded)initiateSingleCall()},650)}
         else if(d.type==='NAME'){acceptRemoteName(d.name)}
         else if(d.type==='DIAG_REQUEST'&&d.requestId){
             diagCollectSnapshot().then(function(report){
@@ -1406,7 +1449,7 @@ function _attachStreamToPlayers(rs){
     forcePlay();
 }
 function activateAllCallSetups(call,rs){
-    if(activeCall!==call||callEnded)return;setStep('STEP4_CONNECTED');_disconnectedSince=0;_step3AttemptCount=0;
+    if(activeCall!==call||callEnded)return;setStep('STEP4_CONNECTED');_disconnectedSince=0;_step3AttemptCount=0;clearDisconnectAlert();
     if(rs){_attachStreamToPlayers(rs);_gotRemoteStream=true}
     else{var pcRs=getRemoteStreamFromPc(call&&call.peerConnection);if(pcRs){_attachStreamToPlayers(pcRs);_gotRemoteStream=true}}
     if(_audioPlayTimer)clearInterval(_audioPlayTimer);
@@ -1421,14 +1464,19 @@ function activateAllCallSetups(call,rs){
 function _handleConnectedStream(call,rs){if(!callEnded&&rs&&activeCall===call){diagMark('stream');diagMark('remoteTrack');activateAllCallSetups(call,rs);diagMediaRender()}}
 function _onIceState(call){
     if(callEnded||!call.peerConnection||activeCall!==call)return;
-    var st=call.peerConnection.iceConnectionState;
+    var pc=call.peerConnection,st=pc.iceConnectionState,cs=pc.connectionState;
     if(st==='checking'){diagMark('checking')}
     if(st==='connected'||st==='completed')diagMark('connected');
     if(st==='checking'){if(!callTimerInterval)setStatusMessage('Connecting...','')}
-    else if(st==='disconnected'){setStatusMessage('Reconnecting...','warn');if(!_disconnectedSince)_disconnectedSince=Date.now()}
-    else if(st==='failed'){setStatusMessage('Reconnecting...','warn');setStep('STEP3_MEDIA_JOIN')}
+    else if(st==='disconnected'||st==='failed'||cs==='disconnected'||cs==='failed'){
+        setStatusMessage('Connection Lost • Reconnecting...','warn');
+        playDisconnectAlert();
+        if(!_disconnectedSince)_disconnectedSince=Date.now();
+        if(st==='failed'||cs==='failed')setStep('STEP3_MEDIA_JOIN');
+    }
     else if(st==='connected'||st==='completed'){
-        var remoteNow=getRemoteStreamFromPc(call.peerConnection);
+        clearDisconnectAlert();_disconnectedSince=0;
+        var remoteNow=getRemoteStreamFromPc(pc);
         if(!remoteNow&&!_gotRemoteStream)setStatusMessage('Connected • Setting up media...','');
         activateAllCallSetups(call,remoteNow);
     }
@@ -1464,13 +1512,39 @@ function setupCall(call){
     }
     call.on('stream',function(rs){diagMediaRender();_handleConnectedStream(call,rs)});
     call.on('error',function(){if(activeCall===call&&!callEnded){activeCall=null;_gotRemoteStream=false;setStep('STEP3_MEDIA_JOIN')}});
-    call.on('close',function(){if(activeCall===call&&!callEnded){activeCall=null;_gotRemoteStream=false;if(callTimerInterval){clearInterval(callTimerInterval);callTimerInterval=null}setStatusMessage(role==='caller'?'Reconnecting...':'Waiting...','warn');setStep('STEP3_MEDIA_JOIN')}});
+    call.on('close',function(){if(activeCall===call&&!callEnded){activeCall=null;_gotRemoteStream=false;if(callTimerInterval){clearInterval(callTimerInterval);callTimerInterval=null}setStatusMessage('Call connection lost • Reconnecting...','warn');playDisconnectAlert();setStep('STEP3_MEDIA_JOIN')}});
 }
 
-function handleNetworkRecovery(){if(!callEnded)setTimeout(function(){if(callEnded)return;if(peer&&!peer.destroyed&&peer.disconnected)try{peer.reconnect()}catch(e){}runCurrentStepSupervisor()},250)}
-window.addEventListener('online',handleNetworkRecovery);
-window.addEventListener('offline',function(){if(!callEnded){if(callTimerInterval){clearInterval(callTimerInterval);callTimerInterval=null}setStatusMessage('Network Lost...','err')}});
-if(navigator.connection&&navigator.connection.addEventListener)navigator.connection.addEventListener('change',handleNetworkRecovery);
+function handleNetworkRecovery(source){
+    if(callEnded)return;
+    var now=Date.now();
+    if(now-_lastNetworkChangeAt<1800)return;
+    _lastNetworkChangeAt=now;
+    setTimeout(function(){
+        if(callEnded)return;
+        if(peer&&!peer.destroyed&&peer.disconnected)try{peer.reconnect()}catch(e){}
+        var pc=activeCall&&activeCall.peerConnection;
+        var bad=!!(pc&&(pc.iceConnectionState==='disconnected'||pc.iceConnectionState==='failed'||pc.connectionState==='disconnected'||pc.connectionState==='failed'));
+        if(bad){
+            playDisconnectAlert();
+            setStatusMessage('Network changed • Restoring call...','warn');
+            if(!_disconnectedSince)_disconnectedSince=Date.now()-8500;
+            runCurrentStepSupervisor();
+        }else if(!activeCall&&_callEverConnected){
+            setStatusMessage('Network restored • Reconnecting...','warn');
+            runCurrentStepSupervisor();
+        }
+    },300);
+}
+window.addEventListener('online',function(){clearDisconnectAlert();handleNetworkRecovery('online')});
+window.addEventListener('offline',function(){
+    if(!callEnded){
+        if(callTimerInterval){clearInterval(callTimerInterval);callTimerInterval=null}
+        setStatusMessage('Network Lost • Waiting for connection...','err');
+        playDisconnectAlert();
+    }
+});
+if(navigator.connection&&navigator.connection.addEventListener)navigator.connection.addEventListener('change',function(){handleNetworkRecovery('connection-change')});
 window.addEventListener('beforeunload',function(){hideCallNotification();stopBackgroundEngine();stopMediaSession();if(_stepLoopTimer)clearInterval(_stepLoopTimer);if(_audioPlayTimer)clearInterval(_audioPlayTimer);if(_statsTimer)clearInterval(_statsTimer);if(!callEnded)sendDataSafe({type:'END_CALL'})});
 
 function openQualityMenu(){updateSaverUI();$('quality-overlay').classList.add('active')}
@@ -1617,7 +1691,7 @@ function returnToOriginalChat(){
 }
 function endCall(byRemote){
     if(callEnded){returnToOriginalChat();return}
-    callEnded=true;hideCallNotification();setStatusMessage(byRemote?'Call Ended by Peer':'Call Ended','');if(_remoteFrameWatchTimer){clearInterval(_remoteFrameWatchTimer);_remoteFrameWatchTimer=null;}
+    callEnded=true;clearDisconnectAlert();hideCallNotification();setStatusMessage(byRemote?'Call Ended by Peer':'Call Ended','');if(_remoteFrameWatchTimer){clearInterval(_remoteFrameWatchTimer);_remoteFrameWatchTimer=null;}
     if(!byRemote)sendDataSafe({type:'END_CALL'});
     try{stopBackgroundEngine()}catch(e){}try{stopMediaSession()}catch(e){}
     if(_stepLoopTimer)clearInterval(_stepLoopTimer);if(_audioPlayTimer)clearInterval(_audioPlayTimer);if(_statsTimer)clearInterval(_statsTimer);if(callTimerInterval)clearInterval(callTimerInterval);
